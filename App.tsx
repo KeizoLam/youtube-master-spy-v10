@@ -867,6 +867,29 @@ export default function App() {
                           <Link size={12} className="group-hover:text-yellow-400 transition-colors" />
                           <span>Save Video Link</span>
                         </button>
+
+                        <button
+                          onClick={() => {
+                            const selectedContent = videos
+                              .filter(v => v.selected)
+                              .map(v => `${v.title}, (${v.viewCount || '0'})`)
+                              .join('\n');
+                            if (selectedContent) {
+                              navigator.clipboard.writeText(selectedContent);
+                              const btn = document.activeElement as HTMLButtonElement;
+                              const originalText = btn.innerText;
+                              btn.innerText = 'Copied!';
+                              setTimeout(() => { if (btn) btn.innerText = originalText; }, 2000);
+                            } else {
+                              alert('Vui lòng chọn ít nhất một video!');
+                            }
+                          }}
+                          className={`flex items-center gap-1.5 text-[10px] font-bold text-slate-400 hover:text-white uppercase tracking-widest transition-colors group border-l border-[#243045] pl-4`}
+                          title="Copy selected video titles and views"
+                        >
+                          <FileText size={12} className="group-hover:text-yellow-400 transition-colors" />
+                          <span>Save Title-Views</span>
+                        </button>
                       </div>
                       <div className="text-[10px] text-slate-500 font-mono uppercase">
                         Showing <span className="text-yellow-400">{filteredVideos.length}</span> of {videos.length}
