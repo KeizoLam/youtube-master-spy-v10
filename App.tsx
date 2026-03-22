@@ -872,7 +872,7 @@ export default function App() {
                           onClick={() => {
                             const selectedContent = videos
                               .filter(v => v.selected)
-                              .map(v => `${v.title}, (${v.viewCount || '0'})`)
+                              .map((v, i) => `${i + 1}. ${v.title}, (${v.viewCount || '0'})`)
                               .join('\n');
                             if (selectedContent) {
                               navigator.clipboard.writeText(selectedContent);
