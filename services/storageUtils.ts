@@ -25,8 +25,12 @@ const xor = (text: string): string => {
 export const secureSave = (key: string, value: any): void => {
   try {
     const jsonString = JSON.stringify(value);
-    const XORed = xor(jsonString);
-    const encoded = btoa(unescape(encodeURIComponent(XORed)));
+    // 1. Encode to URI format first to handle UTF-8 correctly
+    const uriEncoded = encodeURIComponent(jsonString);
+    // 2. XOR the URI-safe string
+    const XORed = xor(uriEncoded);
+    // 3. Base64 for final storage
+    const encoded = btoa(XORed);
     localStorage.setItem(key, encoded);
   } catch (error) {
     console.error('Error saving to secure storage:', error);
@@ -41,11 +45,17 @@ export const secureLoad = <T>(key: string): T | null => {
     const encoded = localStorage.getItem(key);
     if (!encoded) return null;
 
-    const XORed = decodeURIComponent(escape(atob(encoded)));
-    const jsonString = xor(XORed);
+    // 1. Reverse Base64
+    const XORed = atob(encoded);
+    // 2. Reverse XOR
+    const uriEncoded = xor(XORed);
+    // 3. Reverse URI encoding
+    const jsonString = decodeURIComponent(uriEncoded);
+    
     return JSON.parse(jsonString) as T;
   } catch (error) {
-    console.error('Error loading from secure storage:', error);
+    // If it fails, maybe gracefully handle or just return null
+    // We don't log the full error here as it might contain corrupted data noise
     return null;
   }
 };

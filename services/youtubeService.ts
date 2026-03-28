@@ -165,3 +165,114 @@ export const fetchChannelVideos = async (channelId: string, apiKey: string, maxR
 
   return allVideos;
 };
+
+export const fetchLatestVideoInfo = async (channelId: string, apiKey: string): Promise<{ thumbnail: string; publishedAt: string }> => {
+  // First get the uploads playlist ID
+  const channelUrl = `${BASE_URL}/channels?part=contentDetails&id=${channelId}&key=${apiKey}`;
+  const channelResp = await fetch(channelUrl);
+  const channelData = await channelResp.json();
+  
+  if (!channelData.items || channelData.items.length === 0) return { thumbnail: '', publishedAt: '' };
+  const uploadsPlaylistId = channelData.items[0].contentDetails.relatedPlaylists.uploads;
+
+  // Then get the first item from that playlist
+  const playlistUrl = `${BASE_URL}/playlistItems?part=snippet&playlistId=${uploadsPlaylistId}&maxResults=1&key=${apiKey}`;
+  const playlistResp = await fetch(playlistUrl);
+  const playlistData = await playlistResp.json();
+
+  if (!playlistData.items || playlistData.items.length === 0) return { thumbnail: '', publishedAt: '' };
+  const item = playlistData.items[0].snippet;
+  return {
+    thumbnail: item.thumbnails.medium?.url || item.thumbnails.default?.url || '',
+    publishedAt: item.publishedAt
+  };
+};
+
+export const searchYouTubeChannels = async (
+  query: string, 
+  apiKey: string, 
+  maxResults: number = 6,
+  minVideos: number = 70,
+  minSubs: number = 4000,
+  maxDays: number = 15
+): Promise<{ 
+  title: string; 
+  id: string; 
+  thumbnail: string; 
+  videoThumbnail: string;
+  stats: {
+    videoCount: string;
+    subscriberCount: string;
+    lastVideoDays: number | null;
+    handle?: string;
+  }
+}[]> => {
+  // Use a higher internal limit to find channels that meet the criteria
+  const searchLimit = 50;
+  const url = `${BASE_URL}/search?part=snippet&q=${encodeURIComponent(query)}&type=channel&maxResults=${searchLimit}&key=${apiKey}`;
+  const response = await fetch(url);
+  
+  if (!response.ok) throw new Error('Failed to search YouTube channels');
+  
+  const data = await response.json();
+  if (!data.items) return [];
+
+  const initialChannels = data.items.map((item: any) => ({
+    title: item.snippet.title,
+    id: item.id.channelId || item.snippet.channelId,
+    thumbnail: item.snippet.thumbnails.default?.url || item.snippet.thumbnails.medium?.url
+  }));
+
+  // Fetch stats and latest video info for each channel
+  const now = new Date();
+  const enrichedChannels = await Promise.all(initialChannels.map(async (c: any) => {
+    try {
+      // 1. Fetch Stats and Snippet (title, videoCount, subscriberCount)
+      const statsUrl = `${BASE_URL}/channels?part=statistics,snippet&id=${c.id}&key=${apiKey}`;
+      const statsResp = await fetch(statsUrl);
+      const statsData = await statsResp.json();
+      const channelInfo = statsData.items?.[0];
+      const stats = channelInfo?.statistics || {};
+      const actualTitle = channelInfo?.snippet?.title || c.title;
+
+      // 2. Fetch Latest Video Info
+      const videoInfo = await fetchLatestVideoInfo(c.id, apiKey);
+      
+      let lastVideoDays = null;
+      if (videoInfo.publishedAt) {
+        const publishedDate = new Date(videoInfo.publishedAt);
+        const diffTime = Math.abs(now.getTime() - publishedDate.getTime());
+        lastVideoDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
+      }
+
+      return {
+        ...c,
+        title: actualTitle, // Use the canonical title
+        videoThumbnail: videoInfo.thumbnail,
+        stats: {
+          videoCount: stats.videoCount || '0',
+          subscriberCount: stats.subscriberCount || '0',
+          lastVideoDays,
+          handle: channelInfo?.snippet?.customUrl || ''
+        }
+      };
+    } catch (e) {
+      return { 
+        ...c, 
+        videoThumbnail: '', 
+        stats: { videoCount: '0', subscriberCount: '0', lastVideoDays: null } 
+      };
+    }
+  }));
+
+  // Filter channels based on the new criteria: subs > minSubs, videoCount > minVideos, lastVideoDays < maxDays
+  const filteredChannels = enrichedChannels.filter(c => {
+    const subs = parseInt(c.stats.subscriberCount, 10);
+    const vids = parseInt(c.stats.videoCount, 10);
+    const lastVidDays = c.stats.lastVideoDays;
+    return subs > minSubs && vids > minVideos && lastVidDays !== null && lastVidDays < maxDays;
+  });
+
+  // Return at most maxResults
+  return filteredChannels.slice(0, maxResults);
+};;

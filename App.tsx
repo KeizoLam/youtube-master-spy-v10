@@ -5,11 +5,11 @@ import {
   RefreshCw, ChevronRight, History, Zap, ChevronDown, ChevronUp,
   Eye, Calendar, Filter, Hash, Database,
   LayoutDashboard, X, Check, Link,
-  Anchor, Clock, TrendingUp, Heart, Trash2
+  Anchor, Clock, TrendingUp, Heart, Trash2, Image, Copy
 } from 'lucide-react';
 
 import { AppSettings, VideoItem, ChannelInfo, AnalysisResult, HistoryItem } from './types';
-import { extractChannelIdOrHandle, fetchChannelDetails, fetchChannelVideos } from './services/youtubeService';
+import { extractChannelIdOrHandle, fetchChannelDetails, fetchChannelVideos, searchYouTubeChannels } from './services/youtubeService';
 import { secureSave, secureLoad } from './services/storageUtils';
 
 // --- Theme Constants ---
@@ -141,7 +141,7 @@ export default function App() {
   const [analysisResult, setAnalysisResult] = useState<AnalysisResult>(EMPTY_ANALYSIS);
   const [selectedReportVideoIds, setSelectedReportVideoIds] = useState<string[]>([]);
   const [selectedPillarIndices, setSelectedPillarIndices] = useState<number[]>([]);
-  const [activeTab, setActiveTab] = useState<'data' | 'report'>('data');
+  const [activeTab, setActiveTab] = useState<'data' | 'keywords' | 'report'>('data');
 
   // State: History
   const [history, setHistory] = useState<HistoryItem[]>([]);
@@ -161,6 +161,12 @@ export default function App() {
   const [pillarRawText, setPillarRawText] = useState('');
   const [selectedPillars, setSelectedPillars] = useState<Set<string>>(new Set());
   const [isPillarsCollapsed, setIsPillarsCollapsed] = useState(false);
+  const [isSearchingKeyword, setIsSearchingKeyword] = useState<string | null>(null);
+  const [collapsedFormulaCategories, setCollapsedFormulaCategories] = useState<Set<string>>(new Set());
+  const [maxChannelsPerSearch, setMaxChannelsPerSearch] = useState(6);
+  const [minVideosFilter, setMinVideosFilter] = useState(70);
+  const [minSubsFilter, setMinSubsFilter] = useState(4000);
+  const [maxLatestVideoDays, setMaxLatestVideoDays] = useState(15);
 
   const parseKeywords = (text: string) => {
     const lines = text.split('\n');
@@ -193,6 +199,14 @@ export default function App() {
     return groups;
   };
 
+  const formatKeywordGroups = (groups: { category: string; keywords: string[] }[]) => {
+    return groups.map(g => `${g.category}:\n${g.keywords.map(k => `- ${k}`).join('\n')}`).join('\n\n');
+  };
+
+  const formatTitleFormulaGroups = (groups: { category: string; formulas: string[] }[]) => {
+    return groups.map(g => `${g.category}:\n${g.formulas.join('\n')}`).join('\n\n');
+  };
+
   const handleKeywordSave = () => {
     if (!analysisResult) return;
     const groups = parseKeywords(keywordRawText);
@@ -208,6 +222,47 @@ export default function App() {
     setShowKeywordModal(false);
   };
 
+  const deleteKeyword = (category: string, keyword: string) => {
+    if (!analysisResult) return;
+
+    // 1. Update Keyword Groups
+    const nextGroups = (analysisResult.keywordGroups || []).map(group => {
+      if (group.category === category) {
+        return {
+          ...group,
+          keywords: group.keywords.filter(kw => kw !== keyword)
+        };
+      }
+      return group;
+    }).filter(group => group.keywords.length > 0);
+
+    // 2. Update Title Formula Groups (Remove the entire group for this keyword)
+    const nextFormulaGroups = (analysisResult.titleFormulaGroups || []).filter(group => group.category !== keyword);
+
+    // Update state
+    setAnalysisResult({
+      ...analysisResult,
+      keywordGroups: nextGroups,
+      titleFormulaGroups: nextFormulaGroups
+    });
+
+    // Sync raw texts for both dialogs
+    setKeywordRawText(formatKeywordGroups(nextGroups));
+    setTitleFormulaRawText(formatTitleFormulaGroups(nextFormulaGroups));
+
+    // 3. Update selection states
+    const nextSelectedKeywords = new Set(selectedKeywords);
+    nextSelectedKeywords.delete(`${category}:${keyword}`);
+    setSelectedKeywords(nextSelectedKeywords);
+
+    const nextSelectedFormulas = new Set(selectedTitleFormulas);
+    const groupToBeDeleted = (analysisResult.titleFormulaGroups || []).find(g => g.category === keyword);
+    if (groupToBeDeleted) {
+      groupToBeDeleted.formulas.forEach(f => nextSelectedFormulas.delete(`${keyword}:${f}`));
+    }
+    setSelectedTitleFormulas(nextSelectedFormulas);
+  };
+
   const toggleKeyword = (category: string, keyword: string) => {
     const key = `${category}:${keyword}`;
     const next = new Set(selectedKeywords);
@@ -216,12 +271,100 @@ export default function App() {
     setSelectedKeywords(next);
   };
 
+  const searchKeywordChannels = async (groupCategory: string, keyword: string) => {
+    if (!settings.youtubeApiKey) {
+      setShowSettings(true);
+      return;
+    }
+    setIsSearchingKeyword(keyword);
+    try {
+      const results = await searchYouTubeChannels(keyword, settings.youtubeApiKey, maxChannelsPerSearch, minVideosFilter, minSubsFilter, maxLatestVideoDays);
+      if (results.length === 0) {
+        alert('Không tìm thấy kênh nào cho từ khóa này.');
+        return;
+      }
+
+      const formatNumber = (num: string) => {
+        const n = parseInt(num, 10);
+        if (isNaN(n)) return '0';
+        if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
+        if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
+        return n.toString();
+      };
+
+      const formulas = results.map(r => {
+        const statsStr = `${formatNumber(r.stats.videoCount)} video, ${formatNumber(r.stats.subscriberCount)} subs, ${r.stats.lastVideoDays !== null ? `${r.stats.lastVideoDays} ngày trước` : 'N/A'}`;
+        const displayName = r.stats.handle ? `${r.title} (${r.stats.handle})` : r.title;
+        return `${displayName}\nhttps://www.youtube.com/channel/${r.id}\n${statsStr}||${r.videoThumbnail || r.thumbnail}`;
+      });
+      const newGroup = { category: keyword, formulas };
+
+      const nextGroups = [...(analysisResult.titleFormulaGroups || [])];
+      const existingIdx = nextGroups.findIndex(g => g.category === keyword);
+      if (existingIdx >= 0) {
+        nextGroups[existingIdx] = { ...newGroup };
+      } else {
+        nextGroups.push(newGroup);
+      }
+
+      // 4. Clear existing formula selections for this keyword to avoid invalid states
+      const nextSelectedFormulas = new Set(selectedTitleFormulas);
+      const groupToClear = (analysisResult.titleFormulaGroups || []).find(g => g.category === keyword);
+      if (groupToClear) {
+        groupToClear.formulas.forEach(f => nextSelectedFormulas.delete(`${keyword}:${f}`));
+      }
+      setSelectedTitleFormulas(nextSelectedFormulas);
+
+      const nextResult = { ...analysisResult, titleFormulaGroups: nextGroups };
+      setAnalysisResult(nextResult);
+      setTitleFormulaRawText(formatTitleFormulaGroups(nextGroups));
+      
+      // Auto-check the keyword checkbox after search
+      const nextSelected = new Set(selectedKeywords);
+      nextSelected.add(`${groupCategory}:${keyword}`); // We need groupCategory here
+      setSelectedKeywords(nextSelected);
+
+      alert(`Đã thêm ${results.length} kênh tìm kiếm được vào mục "Kết quả search từ khóa"`);
+    } catch (err: any) {
+      alert(`Lỗi khi tìm kiếm: ${err.message}`);
+    } finally {
+      setIsSearchingKeyword(null);
+    }
+  };
+
   const handleTitleFormulaSave = () => {
     if (!analysisResult) return;
-    const groups = parseKeywords(titleFormulaRawText).map(g => ({
-      category: g.category,
-      formulas: g.keywords
-    }));
+    const rawGroups = parseKeywords(titleFormulaRawText);
+    
+    // Pair up Title + Link for the UI
+    const groups = rawGroups.map(g => {
+      const paired: string[] = [];
+      const items = g.keywords; // coming from parseKeywords, which are the formula lines
+      for (let i = 0; i < items.length; i++) {
+        const current = items[i];
+        const next = items[i + 1];
+        const third = items[i + 2];
+        
+        // If current is NOT a link and NEXT is a link, look for a THIRD line (stats)
+        if (next && (next.startsWith('http') || next.startsWith('www.')) && !(current.startsWith('http') || current.startsWith('www.'))) {
+          let pairedStr = `${current}\n${next}`;
+          if (third && (third.includes('video') || third.includes('subs') || third.includes('ngày trước'))) {
+            pairedStr += `\n${third}`;
+            i += 2;
+          } else {
+            i += 1;
+          }
+          paired.push(pairedStr);
+        } else {
+          paired.push(current);
+        }
+      }
+      return {
+        category: g.category,
+        formulas: paired
+      };
+    });
+
     setAnalysisResult({ ...analysisResult, titleFormulaGroups: groups });
 
     // Auto-select all new formulas
@@ -232,6 +375,35 @@ export default function App() {
     setSelectedTitleFormulas(next);
 
     setShowTitleFormulaModal(false);
+  };
+
+  const toggleFormulaCategoryCollapse = (category: string) => {
+    const next = new Set(collapsedFormulaCategories);
+    if (next.has(category)) next.delete(category);
+    else next.add(category);
+    setCollapsedFormulaCategories(next);
+  };
+
+  const deleteTitleFormula = (category: string, formula: string) => {
+    if (!analysisResult || !analysisResult.titleFormulaGroups) return;
+
+    const nextGroups = analysisResult.titleFormulaGroups.map(group => {
+      if (group.category === category) {
+        return {
+          ...group,
+          formulas: group.formulas.filter(f => f !== formula)
+        };
+      }
+      return group;
+    }).filter(group => group.formulas.length > 0);
+
+    setAnalysisResult({ ...analysisResult, titleFormulaGroups: nextGroups });
+    setTitleFormulaRawText(formatTitleFormulaGroups(nextGroups));
+
+    // Also remove from selected set
+    const nextSelected = new Set(selectedTitleFormulas);
+    nextSelected.delete(`${category}:${formula}`);
+    setSelectedTitleFormulas(nextSelected);
   };
 
   const toggleTitleFormula = (category: string, formula: string) => {
@@ -305,6 +477,9 @@ export default function App() {
   };
 
   // --- Effects ---
+  const [appLoaded, setAppLoaded] = useState(false);
+
+  // Load preserved Tab 2 and general state
   useEffect(() => {
     const savedSettings = secureLoad<AppSettings>('master_spy_settings_secure');
     if (savedSettings) {
@@ -323,7 +498,81 @@ export default function App() {
       const legacyHistory = localStorage.getItem('master_spy_history');
       if (legacyHistory) setHistory(JSON.parse(legacyHistory));
     }
+
+    // Load preserved Tab 2 and general state
+    const savedAppState = secureLoad<any>('master_spy_app_state_secure');
+    console.log('Persistence: loading state', savedAppState);
+    if (savedAppState) {
+      if (savedAppState.analysisResult) setAnalysisResult(savedAppState.analysisResult);
+      if (savedAppState.selectedKeywords) setSelectedKeywords(new Set(savedAppState.selectedKeywords));
+      if (savedAppState.selectedTitleFormulas) setSelectedTitleFormulas(new Set(savedAppState.selectedTitleFormulas));
+      if (savedAppState.keywordRawText !== undefined) setKeywordRawText(savedAppState.keywordRawText);
+      if (savedAppState.titleFormulaRawText !== undefined) setTitleFormulaRawText(savedAppState.titleFormulaRawText);
+      if (savedAppState.isKeywordsCollapsed !== undefined) setIsKeywordsCollapsed(savedAppState.isKeywordsCollapsed);
+      if (savedAppState.isTitleFormulasCollapsed !== undefined) setIsTitleFormulasCollapsed(savedAppState.isTitleFormulasCollapsed);
+      if (savedAppState.collapsedFormulaCategories) setCollapsedFormulaCategories(new Set(savedAppState.collapsedFormulaCategories));
+      if (savedAppState.activeTab) setActiveTab(savedAppState.activeTab);
+      if (savedAppState.channelInfo) setChannelInfo(savedAppState.channelInfo);
+      if (savedAppState.videos) setVideos(savedAppState.videos);
+      if (savedAppState.urlInput !== undefined) setUrlInput(savedAppState.urlInput);
+      if (savedAppState.selectedReportVideoIds) setSelectedReportVideoIds(savedAppState.selectedReportVideoIds);
+      if (savedAppState.selectedPillarIndices) setSelectedPillarIndices(savedAppState.selectedPillarIndices);
+      if (savedAppState.maxChannelsPerSearch !== undefined) setMaxChannelsPerSearch(savedAppState.maxChannelsPerSearch);
+      if (savedAppState.minVideosFilter !== undefined) setMinVideosFilter(savedAppState.minVideosFilter);
+      if (savedAppState.minSubsFilter !== undefined) setMinSubsFilter(savedAppState.minSubsFilter);
+      if (savedAppState.maxLatestVideoDays !== undefined) setMaxLatestVideoDays(savedAppState.maxLatestVideoDays);
+    }
+    
+    setAppLoaded(true);
   }, []);
+
+  // Save Tab 2 and general state on changes
+  useEffect(() => {
+    // Prevent overwriting if we haven't loaded yet
+    if (!appLoaded) return;
+    
+    const dataToSave = {
+      analysisResult,
+      selectedKeywords: Array.from(selectedKeywords),
+      selectedTitleFormulas: Array.from(selectedTitleFormulas),
+      keywordRawText,
+      titleFormulaRawText,
+      isKeywordsCollapsed,
+      isTitleFormulasCollapsed,
+      collapsedFormulaCategories: Array.from(collapsedFormulaCategories),
+      activeTab,
+      channelInfo,
+      videos,
+      urlInput,
+      selectedReportVideoIds,
+      selectedPillarIndices,
+      maxChannelsPerSearch,
+      minVideosFilter,
+      minSubsFilter,
+      maxLatestVideoDays
+    };
+    secureSave('master_spy_app_state_secure', dataToSave);
+  }, [
+    appLoaded,
+    analysisResult,
+    selectedKeywords,
+    selectedTitleFormulas,
+    keywordRawText,
+    titleFormulaRawText,
+    isKeywordsCollapsed,
+    isTitleFormulasCollapsed,
+    collapsedFormulaCategories,
+    activeTab,
+    channelInfo,
+    videos,
+    urlInput,
+    selectedReportVideoIds,
+    selectedPillarIndices,
+    maxChannelsPerSearch,
+    minVideosFilter,
+    minSubsFilter,
+    maxLatestVideoDays
+  ]);
 
 
   // Reset video selections when filters change
@@ -532,6 +781,113 @@ export default function App() {
     document.body.removeChild(link);
   };
 
+  const downloadThumbnails = async () => {
+    const selectedVideos = videos.filter(v => v.selected);
+    if (selectedVideos.length === 0) {
+      alert('Vui lòng chọn ít nhất một video!');
+      return;
+    }
+
+    const btn = document.activeElement as HTMLButtonElement;
+    const target = btn?.tagName === 'BUTTON' ? btn : (btn?.closest('button') as HTMLButtonElement);
+    const textSpan = target?.querySelector('span');
+    const originalText = textSpan?.innerText || 'SAVE THUMBNAILS';
+    
+    if (target && textSpan) {
+      target.disabled = true;
+      textSpan.innerText = 'Starting...';
+    }
+
+    let successCount = 0;
+    try {
+      for (let i = 0; i < selectedVideos.length; i++) {
+        const video = selectedVideos[i];
+        if (textSpan) textSpan.innerText = `Saving ${i + 1}/${selectedVideos.length}`;
+        
+        const fileName = `Thumb_${i + 1}.png`;
+        const tryUrls = [
+          `https://img.youtube.com/vi/${video.id}/maxresdefault.jpg`,
+          `https://img.youtube.com/vi/${video.id}/sddefault.jpg`,
+          `https://img.youtube.com/vi/${video.id}/hqdefault.jpg`
+        ];
+
+        let loaded = false;
+        // We use weserv.nl as a proxy to bypass CORS, resize to 1280x720, and convert to PNG
+        for (const originalUrl of tryUrls) {
+          try {
+            const proxyUrl = `https://images.weserv.nl/?url=${encodeURIComponent(originalUrl)}&w=1280&h=720&output=png&fit=cover&a=attention`;
+            const response = await fetch(proxyUrl);
+            if (!response.ok) continue;
+
+            const blob = await response.blob();
+            const blobUrl = URL.createObjectURL(blob);
+
+            const link = document.createElement('a');
+            link.download = fileName;
+            link.href = blobUrl;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            
+            // Allow some time for the browser to register the download before revoking
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+            
+            loaded = true;
+            successCount++;
+            await new Promise(r => setTimeout(r, 400)); // Slightly longer delay for stability
+            break;
+          } catch (e) {
+            continue;
+          }
+        }
+      }
+      
+      if (successCount === 0) {
+        alert('Không thể tải hình ảnh. Vui lòng kiểm tra kết nối mạng hoặc thử lại sau!');
+      } else if (textSpan) {
+        textSpan.innerText = `Saved ${successCount}!`;
+      }
+    } catch (error) {
+      console.error('Download error:', error);
+      alert('Đã xảy ra lỗi trong quá trình tải hình ảnh!');
+      if (textSpan) textSpan.innerText = 'Error!';
+    } finally {
+      if (target && textSpan) {
+        target.disabled = false;
+        setTimeout(() => { if (textSpan) textSpan.innerText = originalText; }, 2000);
+      }
+    }
+  };
+
+  const handleSaveChannelInfo = (e: React.MouseEvent<HTMLButtonElement>) => {
+    if (!channelInfo) return;
+    const info = [
+      `CHANNEL: ${channelInfo.title}`,
+      `HANDLE: ${channelInfo.handle}`,
+      `SUBSCRIBERS: ${parseInt(channelInfo.subscriberCount || '0').toLocaleString()}`,
+      `TOTAL VIDEOS: ${parseInt(channelInfo.videoCount || '0').toLocaleString()}`,
+      `TOTAL VIEWS: ${parseInt(channelInfo.viewCount || '0').toLocaleString()}`,
+      `AVG VIEWS/VIDEO: ${(() => {
+        const views = parseInt(channelInfo.viewCount || '0', 10);
+        const vids = parseInt(channelInfo.videoCount || '0', 10);
+        return vids > 0 ? Math.floor(views / vids).toLocaleString() : '0';
+      })()}`,
+      `PUBLISHED AT: ${channelInfo.publishedAt ? formatDate(channelInfo.publishedAt) : 'N/A'}`,
+      `DESCRIPTION: ${channelInfo.description || 'N/A'}`,
+      `KEYWORDS: ${channelInfo.keywords?.join(', ') || 'N/A'}`
+    ].join('\n');
+    
+    navigator.clipboard.writeText(info);
+    
+    const btn = e.currentTarget;
+    const textSpan = btn.querySelector('span');
+    if (textSpan) {
+      const originalText = textSpan.innerText;
+      textSpan.innerText = 'COPIED!';
+      setTimeout(() => { if (textSpan) textSpan.innerText = originalText; }, 2000);
+    }
+  };
+
   return (
     <div className={`min-h-screen ${THEME.bg} ${THEME.textMain} flex flex-col md:flex-row h-screen font-sans selection:bg-yellow-500/30 selection:text-yellow-200`}>
 
@@ -616,7 +972,7 @@ export default function App() {
         <main className="flex-1 overflow-y-auto p-4 md:p-8 space-y-8 scroll-smooth scrollbar-thin">
 
           {/* STEP 1: Input */}
-          <section className="max-w-5xl mx-auto w-full">
+          <section className="max-w-[1152px] mx-auto w-full">
             <div className={`p-1.5 rounded-2xl bg-gradient-to-br from-[#243045] to-[#0f1623] shadow-2xl`}>
               <div className={`${THEME.card} rounded-xl p-1 flex items-center`}>
                 <div className="pl-4 pr-2 text-slate-500"><Youtube size={20} /></div>
@@ -647,7 +1003,7 @@ export default function App() {
 
           {/* TABS NAVIGATION */}
           {channelInfo && (
-            <div className="max-w-7xl mx-auto w-full flex gap-1 border-b border-[#243045] mb-8">
+            <div className="max-w-[1440px] mx-auto w-full flex gap-1 border-b border-[#243045] mb-8">
               <button
                 onClick={() => setActiveTab('data')}
                 className={`pb-4 px-6 text-[10px] font-black uppercase tracking-[0.2em] flex items-center gap-2 transition-all relative ${activeTab === 'data' ? 'text-yellow-400' : 'text-slate-500 hover:text-slate-300'}`}
@@ -656,10 +1012,17 @@ export default function App() {
                 {activeTab === 'data' && <div className="absolute bottom-0 left-0 w-full h-0.5 bg-yellow-400 shadow-[0_0_10px_rgba(250,204,21,0.5)]"></div>}
               </button>
               <button
+                onClick={() => setActiveTab('keywords')}
+                className={`pb-4 px-6 text-[10px] font-black uppercase tracking-[0.2em] flex items-center gap-2 transition-all relative ${activeTab === 'keywords' ? 'text-yellow-400' : 'text-slate-500 hover:text-slate-300'}`}
+              >
+                <span className="opacity-50">02.</span> Research Keywords
+                {activeTab === 'keywords' && <div className="absolute bottom-0 left-0 w-full h-0.5 bg-yellow-400 shadow-[0_0_10px_rgba(250,204,21,0.5)]"></div>}
+              </button>
+              <button
                 onClick={() => setActiveTab('report')}
                 className={`pb-4 px-6 text-[10px] font-black uppercase tracking-[0.2em] flex items-center gap-2 transition-all relative ${activeTab === 'report' ? 'text-yellow-400' : 'text-slate-500 hover:text-slate-300'}`}
               >
-                <span className="opacity-50">02.</span> Analysis Report
+                <span className="opacity-50">03.</span> Analysis Report
                 {activeTab === 'report' && <div className="absolute bottom-0 left-0 w-full h-0.5 bg-yellow-400 shadow-[0_0_10px_rgba(250,204,21,0.5)]"></div>}
               </button>
             </div>
@@ -667,11 +1030,19 @@ export default function App() {
 
           {/* STEP 2: Channel Info & Filters */}
           {activeTab === 'data' && channelInfo && (
-            <section className="max-w-7xl mx-auto w-full animate-in slide-in-from-bottom-4 duration-500">
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <section className="max-w-[1440px] mx-auto w-full animate-in slide-in-from-bottom-4 duration-500">
+              <div className="flex flex-col lg:flex-row gap-6">
 
                 {/* Channel Card */}
-                <div className={`lg:col-span-4 ${THEME.card} border ${THEME.border} rounded-2xl p-6 flex flex-col items-center text-center shadow-lg relative overflow-hidden group`}>
+                <div className={`lg:w-[30%] ${THEME.card} border ${THEME.border} rounded-2xl p-6 flex flex-col items-center text-center shadow-lg relative overflow-hidden group`}>
+                  <button
+                    onClick={handleSaveChannelInfo}
+                    className="absolute top-4 right-4 flex items-center gap-1.5 px-2.5 py-1.5 text-[9px] font-bold text-slate-500 hover:text-yellow-400 transition-all bg-[#0B1121]/50 rounded-lg border border-[#243045] hover:border-yellow-500/30 z-10"
+                    title="Save channel information to clipboard"
+                  >
+                    <Copy size={12} />
+                    <span>SAVE INFO</span>
+                  </button>
                   <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-transparent via-yellow-500 to-transparent opacity-30 group-hover:opacity-100 transition-opacity"></div>
                   <img src={channelInfo.thumbnail} alt={channelInfo.title} className="w-20 h-20 rounded-full border-2 border-[#243045] mb-4 shadow-xl" />
                   <h2 className="text-xl font-bold text-white mb-1">{channelInfo.title}</h2>
@@ -736,7 +1107,7 @@ export default function App() {
                 </div>
 
                 {/* Filters & Listbox */}
-                <div className={`lg:col-span-8 flex flex-col gap-6`}>
+                <div className={`lg:w-[70%] flex flex-col gap-6`}>
                   {/* Filter Controls */}
                   <div className={`${THEME.card} border ${THEME.border} rounded-2xl p-6 shadow-lg`}>
                     <div className="flex items-center gap-2 mb-6 text-slate-300 font-bold border-b border-[#243045] pb-3 uppercase text-xs tracking-wider">
@@ -800,7 +1171,7 @@ export default function App() {
 
                         <div>
                           <label className="text-xs text-slate-400 mb-3 flex items-center justify-between font-bold">
-                            <span className="flex items-center gap-2"><TrendingUp size={14} /> MIN OUTLIER SCORE</span>
+                            <span className="flex items-center gap-2"><TrendingUp size={14} /> MIN OUTLIER SCORE [GROWTH]</span>
                             <span className={THEME.accent}>x{filterMinOutlier}</span>
                           </label>
                           <input
@@ -820,7 +1191,7 @@ export default function App() {
                   </div>
 
                   {/* Video Listbox (Compact Selection) */}
-                  <div className={`${THEME.card} border ${THEME.border} rounded-2xl p-6 shadow-lg flex-1 flex flex-col min-h-[400px]`}>
+                  <div className={`${THEME.card} border ${THEME.border} rounded-2xl p-6 shadow-lg flex-1 flex flex-col min-h-[750px]`}>
                     <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-4">
                       <div className="flex items-center gap-2 text-slate-300 font-bold uppercase text-xs tracking-wider">
                         <CheckSquare size={14} className={THEME.accent} /> Video Selection List
@@ -848,15 +1219,16 @@ export default function App() {
                           {filteredVideos.length > 0 && filteredVideos.every(v => v.selected) ? 'Deselect All' : 'Select All'}
                         </button>
                         <button
-                          onClick={() => {
+                          onClick={(e) => {
                             const selectedLinks = videos.filter(v => v.selected).map(v => `https://www.youtube.com/watch?v=${v.id}`).join('\n');
                             if (selectedLinks) {
                               navigator.clipboard.writeText(selectedLinks);
-                              // Simple feedback
-                              const btn = document.activeElement as HTMLButtonElement;
-                              const originalText = btn.innerText;
-                              btn.innerText = 'Copied!';
-                              setTimeout(() => { if (btn) btn.innerText = originalText; }, 2000);
+                              const textSpan = e.currentTarget.querySelector('span');
+                              if (textSpan) {
+                                const originalText = textSpan.innerText;
+                                textSpan.innerText = 'Copied!';
+                                setTimeout(() => { if (textSpan) textSpan.innerText = originalText; }, 2000);
+                              }
                             } else {
                               alert('Vui lòng chọn ít nhất một video!');
                             }
@@ -868,27 +1240,44 @@ export default function App() {
                           <span>Save Video Link</span>
                         </button>
 
+
                         <button
-                          onClick={() => {
+                          onClick={(e) => {
                             const selectedContent = videos
                               .filter(v => v.selected)
-                              .map((v, i) => `${i + 1}. ${v.title}, (${v.viewCount || '0'})`)
+                              .map((v, i) => {
+                                const views = parseInt(v.viewCount || '0', 10);
+                                const avgViews = channelInfo ? (parseInt(channelInfo.viewCount || '0') / (parseInt(channelInfo.videoCount || '1') || 1)) : 0;
+                                const score = avgViews > 0 ? (views / avgViews) : 0;
+                                return `${i + 1}. ${v.title}, Views: ${v.viewCount || '0'}, Growth: x${score.toFixed(1)}`;
+                              })
                               .join('\n');
                             if (selectedContent) {
                               navigator.clipboard.writeText(selectedContent);
-                              const btn = document.activeElement as HTMLButtonElement;
-                              const originalText = btn.innerText;
-                              btn.innerText = 'Copied!';
-                              setTimeout(() => { if (btn) btn.innerText = originalText; }, 2000);
+                              const textSpan = e.currentTarget.querySelector('span');
+                              if (textSpan) {
+                                const originalText = textSpan.innerText;
+                                textSpan.innerText = 'Copied!';
+                                setTimeout(() => { if (textSpan) textSpan.innerText = originalText; }, 2000);
+                              }
                             } else {
                               alert('Vui lòng chọn ít nhất một video!');
                             }
                           }}
                           className={`flex items-center gap-1.5 text-[10px] font-bold text-slate-400 hover:text-white uppercase tracking-widest transition-colors group border-l border-[#243045] pl-4`}
-                          title="Copy selected video titles and views"
+                          title="Copy selected video titles, views and growth"
                         >
-                          <FileText size={12} className="group-hover:text-yellow-400 transition-colors" />
-                          <span>Save Title-Views</span>
+                          <TrendingUp size={12} className="group-hover:text-yellow-400 transition-colors" />
+                          <span>SAVE TITLE-VIEWS-GROWTH</span>
+                        </button>
+
+                        <button
+                          onClick={downloadThumbnails}
+                          className={`flex items-center gap-1.5 text-[10px] font-bold text-slate-400 hover:text-white uppercase tracking-widest transition-colors group border-l border-[#243045] pl-4`}
+                          title="Download selected video thumbnails as HD PNG"
+                        >
+                          <Image size={12} className="group-hover:text-yellow-400 transition-colors" />
+                          <span>SAVE THUMBNAILS</span>
                         </button>
                       </div>
                       <div className="text-[10px] text-slate-500 font-mono uppercase">
@@ -896,7 +1285,7 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="flex-1 overflow-y-auto border border-[#243045] rounded-xl bg-[#0B1121]/50 scrollbar-thin max-h-[400px]">
+                    <div className="flex-1 overflow-y-auto border border-[#243045] rounded-xl bg-[#0B1121]/50 scrollbar-thin max-h-[650px]">
                       {filteredVideos.length === 0 ? (
                         <div className="p-10 text-center text-slate-600 italic text-sm">
                           No videos match your filters.
@@ -1016,7 +1405,7 @@ export default function App() {
                                       </span>
                                       {settings.showTooltips !== false && (
                                         <div className="absolute top-full mt-2 left-1/2 -translate-x-1/2 w-40 p-2 bg-slate-900 border border-yellow-500/30 rounded shadow-2xl opacity-0 invisible group-hover/tooltip:opacity-100 group-hover/tooltip:visible transition-all duration-200 z-50 pointer-events-none text-center">
-                                          <p className="text-[10px] text-slate-200 font-sans normal-case leading-tight">
+                                        <p className="text-[10px] text-slate-200 font-sans normal-case leading-tight">
                                             <span className="text-green-400 font-bold block mb-0.5">Đột phá</span>
                                             Chỉ số tăng trưởng so với trung bình kênh.
                                           </p>
@@ -1064,7 +1453,7 @@ export default function App() {
 
           {/* STEP 3: Video Grid View (Optional, keep for visual reference) */}
           {activeTab === 'data' && filteredVideos.length > 0 && (
-            <section className="max-w-7xl mx-auto w-full">
+            <section className="max-w-[1440px] mx-auto w-full">
               <div className="flex items-center gap-2 mb-4 text-slate-400 text-xs font-bold uppercase tracking-widest">
                 <LayoutDashboard size={14} /> Visual Grid View
               </div>
@@ -1157,503 +1546,527 @@ export default function App() {
               <div className="sticky bottom-8 mt-8 flex justify-center z-30 pointer-events-none">
                 <div className="pointer-events-auto bg-[#0f1623] border border-yellow-500/20 p-4 rounded-2xl shadow-[0_10px_40px_-10px_rgba(0,0,0,0.5)] flex items-center gap-4 backdrop-blur-md">
                   <div className="text-xs font-bold text-slate-400 uppercase tracking-wider">
-                    <span className="text-white text-base mr-1.5">{filteredVideos.filter(v => v.selected).length}</span> selected
+                    <span className="text-white text-base mr-1.5">{filteredVideos.filter(v => v.selected).length}</span> videos selected
                   </div>
                 </div>
               </div>
             </section>
           )}
+          {activeTab === 'keywords' && (
+            <section className="max-w-[1440px] mx-auto w-full animate-in slide-in-from-bottom-8 fade-in duration-700 pb-20">
+              <SectionHeader
+                title="Research Keywords"
+                icon={Hash}
+              />
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                {/* KEYWORD SET (LISTBOX STYLE) */}
+                <div className={`${THEME.card} border ${THEME.border} p-5 rounded-2xl bg-gradient-to-br from-[#151e2e] to-[#1a2436]`}>
+                  <div className="flex items-center justify-between mb-4">
+                    <h3 className="text-yellow-400 text-[10px] font-black uppercase tracking-widest flex items-center gap-2">
+                      <Hash size={12} /> Bộ từ khóa
+                    </h3>
+                    <div className="flex items-center gap-3">
+                      <button
+                        onClick={() => {
+                          const raw = formatKeywordGroups(analysisResult.keywordGroups || []);
+                          setKeywordRawText(raw);
+                          setShowKeywordModal(true);
+                        }}
+                        className="text-[10px] font-bold text-yellow-500 hover:text-yellow-400 uppercase tracking-wider flex items-center gap-1.5 transition-colors"
+                      >
+                        <RefreshCw size={12} /> Dán/Sửa bộ từ khóa
+                      </button>
 
-          {/* STEP 4: Analysis Results */}
+                      <button
+                        onClick={() => setIsKeywordsCollapsed(!isKeywordsCollapsed)}
+                        className="text-[10px] font-bold text-slate-400 hover:text-white uppercase tracking-wider flex items-center gap-1.5 transition-colors border-l border-[#243045] pl-3"
+                        title={isKeywordsCollapsed ? "Mở rộng" : "Thu gọn"}
+                      >
+                        {isKeywordsCollapsed ? (
+                          <><ChevronDown size={14} /> Mở rộng</>
+                        ) : (
+                          <><ChevronUp size={14} /> Thu gọn</>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  {!isKeywordsCollapsed && (
+                    <div className="overflow-x-auto animate-in slide-in-from-top-2 duration-200">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-[#243045]">
+                            <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider w-10">#</th>
+                            <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider">Nhóm từ khóa</th>
+                            <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider text-right w-24">
+                              <div className="flex flex-col items-end gap-1">
+                                <span>Bộ lọc Kênh kết quả</span>
+                                <div className="flex items-center gap-1.5 bg-[#0f172a] border border-[#243045] rounded px-1.5 py-0.5 group-hover/header:border-yellow-500/50 transition-colors">
+                                  <div className="flex items-center gap-1">
+                                    <span className="text-[7px] text-slate-600 font-bold uppercase whitespace-nowrap">Min Vids:</span>
+                                    <input 
+                                      type="number" 
+                                      min="0" 
+                                      max="10000" 
+                                      value={minVideosFilter}
+                                      onChange={(e) => setMinVideosFilter(parseInt(e.target.value) || 0)}
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="w-10 bg-transparent border-none outline-none text-[9px] text-white font-bold text-center p-0 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                    />
+                                  </div>
+                                  <div className="w-[1px] h-3 bg-[#243045]"></div>
+                                  <div className="flex items-center gap-1">
+                                    <span className="text-[7px] text-slate-600 font-bold uppercase whitespace-nowrap">Min Subs:</span>
+                                    <input 
+                                      type="number" 
+                                      min="0" 
+                                      max="10000000" 
+                                      value={minSubsFilter}
+                                      onChange={(e) => setMinSubsFilter(parseInt(e.target.value) || 0)}
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="w-16 bg-transparent border-none outline-none text-[9px] text-white font-bold text-center p-0 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                    />
+                                  </div>
+                                  <div className="w-[1px] h-3 bg-[#243045]"></div>
+                                  <div className="flex items-center gap-1">
+                                    <span className="text-[7px] text-slate-600 font-bold uppercase whitespace-nowrap">Max Days:</span>
+                                    <input 
+                                      type="number" 
+                                      min="1" 
+                                      max="365" 
+                                      value={maxLatestVideoDays}
+                                      onChange={(e) => setMaxLatestVideoDays(parseInt(e.target.value) || 1)}
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="w-8 bg-transparent border-none outline-none text-[9px] text-white font-bold text-center p-0 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                    />
+                                  </div>
+                                  <div className="w-[1px] h-3 bg-[#243045]"></div>
+                                  <div className="flex items-center gap-1">
+                                    <span className="text-[7px] text-slate-600 font-bold uppercase whitespace-nowrap">Max:</span>
+                                    <input 
+                                      type="number" 
+                                      min="1" 
+                                      max="50" 
+                                      value={maxChannelsPerSearch}
+                                      onChange={(e) => setMaxChannelsPerSearch(parseInt(e.target.value) || 1)}
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="w-6 bg-transparent border-none outline-none text-[9px] text-yellow-500 font-black text-center p-0 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                    />
+                                  </div>
+                                </div>
+                              </div>
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#243045]/50">
+                          {(!analysisResult.keywordGroups || analysisResult.keywordGroups.length === 0) ? (
+                            <tr>
+                              <td colSpan={3} className="py-8 text-center text-slate-600 italic text-xs">
+                                Chưa có bộ từ khóa. Nhấn "Dán/Sửa bộ từ khóa" để thêm.
+                              </td>
+                            </tr>
+                          ) : (
+                            analysisResult.keywordGroups.map((group, i) => {
+                              const allSelected = group.keywords.every(kw => selectedKeywords.has(`${group.category}:${kw}`));
+                              const someSelected = group.keywords.some(kw => selectedKeywords.has(`${group.category}:${kw}`));
+
+                              return (
+                                <React.Fragment key={i}>
+                                  <tr className="group hover:bg-white/5 transition-colors">
+                                    <td className="py-4 text-[10px] font-mono text-slate-500">
+                                      <div className="flex items-center gap-2">
+                                        <input
+                                          type="checkbox"
+                                          className="w-3 h-3 rounded border-[#243045] bg-[#0B1121] text-yellow-500 focus:ring-yellow-500/20"
+                                          checked={allSelected}
+                                          ref={el => { if (el) el.indeterminate = someSelected && !allSelected; }}
+                                          onChange={() => toggleCategory(group.category, group.keywords)}
+                                        />
+                                        {i + 1}
+                                      </div>
+                                    </td>
+                                    <td className="py-4 pr-4">
+                                      <div
+                                        className="text-sm font-bold text-slate-200 group-hover:text-white transition-colors cursor-pointer flex items-center gap-2"
+                                        onClick={() => toggleCategory(group.category, group.keywords)}
+                                      >
+                                        {group.category}
+                                      </div>
+                                    </td>
+                                    <td className="py-4 text-right">
+                                      <span className="text-[10px] font-mono text-yellow-400/80 bg-yellow-500/10 px-2 py-1 rounded border border-yellow-500/20">
+                                        {group.keywords.length} từ khóa
+                                      </span>
+                                    </td>
+                                  </tr>
+                                  <tr>
+                                    <td colSpan={3} className="pb-4 pt-1 px-4">
+                                      <div className="bg-[#0B1121]/50 rounded-xl border border-[#243045]/50 p-3 flex flex-col gap-1.5 ml-8">
+                                        {group.keywords.map((kw, j) => (
+                                          <div
+                                            key={j}
+                                            className={`flex items-center justify-between group/kw text-[11px] px-3 py-1.5 rounded-lg transition-all select-none w-full ${selectedKeywords.has(`${group.category}:${kw}`)
+                                              ? 'bg-yellow-500/10 text-yellow-400'
+                                              : 'text-slate-500 hover:bg-white/5'
+                                              }`}
+                                          >
+                                            <label className="flex items-center gap-3 cursor-default flex-1 min-w-0">
+                                              <input
+                                                type="checkbox"
+                                                className="w-3 h-3 rounded-sm border-[#243045] bg-black/20 text-yellow-500 focus:ring-0 opacity-50 cursor-not-allowed"
+                                                checked={selectedKeywords.has(`${group.category}:${kw}`)}
+                                                readOnly
+                                              />
+                                              <span className="truncate">{kw}</span>
+                                            </label>
+                                            <div className="flex items-center gap-1.5 opacity-100 transition-all">
+                                              <button
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  searchKeywordChannels(group.category, kw);
+                                                }}
+                                                disabled={isSearchingKeyword === kw}
+                                                className={`flex items-center gap-1.5 px-2 py-0.5 rounded text-[10px] font-bold transition-all ${isSearchingKeyword === kw
+                                                  ? 'bg-yellow-500/10 text-yellow-400 animate-pulse'
+                                                  : 'bg-yellow-500/10 text-yellow-500 hover:bg-yellow-500/20 active:scale-95'
+                                                  }`}
+                                                title="Tìm kiếm kênh"
+                                              >
+                                                {isSearchingKeyword === kw ? <RefreshCw size={10} className="animate-spin" /> : <Search size={10} />}
+                                                <span>SEARCH</span>
+                                              </button>
+                                              <button
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  deleteKeyword(group.category, kw);
+                                                }}
+                                                className="opacity-0 group-hover/kw:opacity-100 p-1 hover:text-rose-500 transition-all"
+                                                title="Xóa từ khóa"
+                                              >
+                                                <Trash2 size={12} />
+                                              </button>
+                                            </div>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                </React.Fragment>
+                              );
+                            })
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* TITLE FORMULA SET (LISTBOX STYLE) */}
+                <div className={`${THEME.card} border ${THEME.border} p-5 rounded-2xl bg-gradient-to-br from-[#151e2e] to-[#1a2436]`}>
+                  <div className="flex items-center justify-between mb-4">
+                    <h3 className="text-yellow-400 text-[10px] font-black uppercase tracking-widest flex items-center gap-2">
+                      <Hash size={12} /> Kết quả search từ khóa
+                    </h3>
+                    <div className="flex items-center gap-3">
+                      <button
+                        onClick={() => {
+                          const raw = formatTitleFormulaGroups(analysisResult.titleFormulaGroups || []);
+                          setTitleFormulaRawText(raw);
+                          setShowTitleFormulaModal(true);
+                        }}
+                        className="text-[10px] font-bold text-yellow-500 hover:text-yellow-400 uppercase tracking-wider flex items-center gap-1.5 transition-colors"
+                      >
+                        <RefreshCw size={12} /> Dán/Sửa kết quả search từ khóa
+                      </button>
+
+                      <button
+                        onClick={() => setIsTitleFormulasCollapsed(!isTitleFormulasCollapsed)}
+                        className="text-[10px] font-bold text-slate-400 hover:text-white uppercase tracking-wider flex items-center gap-1.5 transition-colors border-l border-[#243045] pl-3"
+                        title={isTitleFormulasCollapsed ? "Mở rộng" : "Thu gọn"}
+                      >
+                        {isTitleFormulasCollapsed ? (
+                          <><ChevronDown size={14} /> Mở rộng</>
+                        ) : (
+                          <><ChevronUp size={14} /> Thu gọn</>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  {!isTitleFormulasCollapsed && (
+                    <div className="overflow-x-auto animate-in slide-in-from-top-2 duration-200">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-[#243045]">
+                            <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider w-10">#</th>
+                            <th colSpan={2} className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider">Nhóm kết quả</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#243045]/50">
+                          {(!analysisResult.titleFormulaGroups || analysisResult.titleFormulaGroups.length === 0) ? (
+                            <tr>
+                              <td colSpan={3} className="py-8 text-center text-slate-600 italic text-xs">
+                                Chưa có kết quả search từ khóa. Nhấn "Dán/Sửa kết quả search từ khóa" để thêm.
+                              </td>
+                            </tr>
+                          ) : (
+                            analysisResult.titleFormulaGroups.map((group, i) => {
+                              const allSelected = group.formulas.every(f => selectedTitleFormulas.has(`${group.category}:${f}`));
+                              const someSelected = group.formulas.some(f => selectedTitleFormulas.has(`${group.category}:${f}`));
+
+                              return (
+                                <React.Fragment key={i}>
+                                  <tr className="group hover:bg-white/5 transition-colors">
+                                    <td className="py-4 text-[10px] font-mono text-slate-500">
+                                      <div className="flex items-center gap-2">
+                                        <input
+                                          type="checkbox"
+                                          className="w-3 h-3 rounded border-[#243045] bg-[#0B1121] text-yellow-500 focus:ring-yellow-500/20"
+                                          checked={allSelected}
+                                          ref={el => { if (el) el.indeterminate = someSelected && !allSelected; }}
+                                          onChange={() => toggleTitleFormulaCategory(group.category, group.formulas)}
+                                        />
+                                        {i + 1}
+                                      </div>
+                                    </td>
+                                    <td className="py-4 pr-4">
+                                      <div
+                                        className="text-sm font-bold text-slate-200 group-hover:text-white transition-colors cursor-pointer flex items-center"
+                                        onClick={() => toggleTitleFormulaCategory(group.category, group.formulas)}
+                                      >
+                                        <span className="shrink-0">{group.category}</span>
+                                        <span className="ml-[50px] text-[10px] font-mono text-yellow-400/80 bg-yellow-500/10 px-2 py-1 rounded border border-[#344158]">
+                                           {group.formulas.length} kết quả
+                                         </span>
+                                       </div>
+                                     </td>
+                                     <td className="py-4 text-right pr-4">
+                                       <button
+                                         onClick={(e) => {
+                                           e.stopPropagation();
+                                           toggleFormulaCategoryCollapse(group.category);
+                                         }}
+                                         className="p-1 px-2 text-[10px] font-bold text-slate-400 hover:text-yellow-400 hover:bg-yellow-500/10 rounded transition-all flex items-center gap-1 ml-auto"
+                                         title={collapsedFormulaCategories.has(group.category) ? "Mở rộng" : "Thu gọn"}
+                                       >
+                                         {collapsedFormulaCategories.has(group.category) ? (
+                                           <><ChevronDown size={14} /> Mở rộng</>
+                                         ) : (
+                                           <><ChevronUp size={14} /> Thu gọn</>
+                                         )}
+                                       </button>
+                                     </td>
+                                   </tr>
+                                   {!collapsedFormulaCategories.has(group.category) && (
+                                     <tr>
+                                       <td colSpan={3} className="pb-4 pt-1 px-4">
+                                         <div className="bg-[#0B1121]/50 rounded-xl border border-[#243045]/50 p-3 flex flex-col gap-1.5 ml-8">
+                                         {group.formulas.map((f, j) => {
+                                           const parts = f.split('||');
+                                           const lines = parts[0].split('\n');
+                                           const thumbnail = parts[1] || '';
+                                           const title = lines[0];
+                                           const link = lines[1];
+                                           const stats = lines[2];
+
+                                           return (
+                                             <div
+                                               key={j}
+                                               className={`flex items-center justify-between group/tf text-[11px] px-3 py-2 rounded-lg transition-all select-none w-full ${selectedTitleFormulas.has(`${group.category}:${f}`)
+                                                 ? 'bg-yellow-500/10 text-yellow-400'
+                                                 : 'text-slate-500 hover:bg-white/5'
+                                                 }`}
+                                             >
+                                               <label className="flex items-center gap-3 cursor-pointer flex-1 min-w-0">
+                                                 <input
+                                                   type="checkbox"
+                                                   className="w-3 h-3 rounded-sm border-[#243045] bg-black/20 text-yellow-500 focus:ring-0"
+                                                   checked={selectedTitleFormulas.has(`${group.category}:${f}`)}
+                                                   onChange={() => toggleTitleFormula(group.category, f)}
+                                                 />
+                                                 <div className="flex items-center gap-3 flex-1 min-w-0">
+                                                   {thumbnail && (
+                                                     <img src={thumbnail} alt="" className="w-20 aspect-video rounded-lg border border-[#243045] object-cover shrink-0" />
+                                                   )}
+                                                   <div className="flex flex-col min-w-0 gap-0.5">
+                                                     <span className="text-[11px] font-bold text-slate-200 truncate">{title}</span>
+                                                     {link && (
+                                                       <span className="truncate text-sky-400 group-hover/tf:text-sky-300 text-[10px] opacity-80 font-mono">
+                                                         <a href={link} target="_blank" rel="noopener noreferrer" className="hover:underline" onClick={(e) => e.stopPropagation()}>{link}</a>
+                                                       </span>
+                                                     )}
+                                                     {stats && (
+                                                       <span className="text-[10px] text-slate-400 font-medium truncate italic pb-0.5">
+                                                         {stats}
+                                                       </span>
+                                                     )}
+                                                     {!link && !stats && lines.slice(1).map((line, idx) => (
+                                                       <span key={idx} className={`truncate ${line.startsWith('http') ? 'text-sky-400 group-hover/tf:text-sky-300 text-[10px] opacity-80' : ''}`}>
+                                                         {line.startsWith('http') ? (
+                                                           <a href={line} target="_blank" rel="noopener noreferrer" className="hover:underline" onClick={(e) => e.stopPropagation()}>{line}</a>
+                                                         ) : line}
+                                                       </span>
+                                                     ))}
+                                                   </div>
+                                                 </div>
+                                               </label>
+                                               <button
+                                                 onClick={(e) => {
+                                                   e.stopPropagation();
+                                                   deleteTitleFormula(group.category, f);
+                                                 }}
+                                                 className="opacity-0 group-hover/tf:opacity-100 p-1 hover:text-rose-500 transition-all"
+                                                 title="Xóa công thức"
+                                               >
+                                                 <Trash2 size={12} />
+                                               </button>
+                                             </div>
+                                           );
+                                         })}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                )}
+                              </React.Fragment>
+                              );
+                            })
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* STEP 5: Analysis Results */}
           {activeTab === 'report' && (
-            <section className="max-w-7xl mx-auto w-full animate-in slide-in-from-bottom-8 fade-in duration-700 pb-20">
+            <section className="max-w-[1440px] mx-auto w-full animate-in slide-in-from-bottom-8 fade-in duration-700 pb-20">
               <SectionHeader
                 title="Analysis Report"
                 icon={FileText}
                 rightContent={
                   <div className="flex gap-2">
-                    <button onClick={() => exportData('txt')} className="px-3 py-1.5 bg-[#1e293b] hover:bg-[#243045] rounded-md text-xs font-bold text-slate-300 flex items-center gap-2 border border-[#243045] transition-colors">
+                    <button onClick={() => exportData('txt')} className="px-3 py-1.5 bg-[#1e293b] hover:bg-[#243045] rounded-md text-xs font-bold text-slate-100 flex items-center gap-2 border border-[#243045] transition-colors">
                       <FileText size={14} /> .TXT
                     </button>
-                    <button onClick={() => exportData('json')} className="px-3 py-1.5 bg-[#1e293b] hover:bg-[#243045] rounded-md text-xs font-bold text-slate-300 flex items-center gap-2 border border-[#243045] transition-colors">
+                    <button onClick={() => exportData('json')} className="px-3 py-1.5 bg-[#1e293b] hover:bg-[#243045] rounded-md text-xs font-bold text-slate-100 flex items-center gap-2 border border-[#243045] transition-colors">
                       <Download size={14} /> .JSON
                     </button>
                   </div>
                 }
               />
 
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
-
-                    {/* Left Column: Content Pillars */}
-                    <div className="space-y-6">
-                      {/* CONTENT PILLARS */}
-                      <div className={`${THEME.card} border ${THEME.border} p-5 rounded-2xl bg-gradient-to-br from-[#151e2e] to-[#1a2436]`}>
-                        <h3 className="text-yellow-400 text-[10px] font-black uppercase tracking-widest mb-4 flex items-center gap-2">
-                          <LayoutDashboard size={12} /> Content Pillars
-                        </h3>
-                        <div className="overflow-x-auto">
-                          <table className="w-full text-left border-collapse">
-                            <thead>
-                              <tr className="border-b border-[#243045]">
-                                <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider w-8 text-center">
-                                  <div className="flex justify-center">
-                                    <div
-                                      className={`w-3.5 h-3.5 rounded border flex items-center justify-center transition-colors cursor-pointer ${selectedPillarIndices.length === (analysisResult?.contentPillars?.length || 0) && (analysisResult?.contentPillars?.length || 0) > 0 ? 'bg-yellow-500 border-yellow-500' : 'border-[#243045] hover:border-yellow-500/50'}`}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        if (selectedPillarIndices.length === (analysisResult?.contentPillars?.length || 0)) {
-                                          setSelectedPillarIndices([]);
-                                        } else {
-                                          setSelectedPillarIndices(analysisResult?.contentPillars?.map((_, i) => i) || []);
-                                        }
-                                      }}
-                                    >
-                                      {selectedPillarIndices.length === (analysisResult?.contentPillars?.length || 0) && (analysisResult?.contentPillars?.length || 0) > 0 && <Check size={8} className="text-black font-black" />}
-                                    </div>
+              <div className="w-full">
+                {/* CONTENT PILLARS */}
+                <div className={`${THEME.card} border ${THEME.border} p-5 rounded-2xl bg-gradient-to-br from-[#151e2e] to-[#1a2436]`}>
+                  <h3 className="text-yellow-400 text-[10px] font-black uppercase tracking-widest mb-4 flex items-center gap-2">
+                    <LayoutDashboard size={12} /> Content Pillars
+                  </h3>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-[#243045]">
+                          <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider w-8 text-center">
+                            <div className="flex justify-center">
+                              <div
+                                className={`w-3.5 h-3.5 rounded border flex items-center justify-center transition-colors cursor-pointer ${selectedPillarIndices.length === (analysisResult?.contentPillars?.length || 0) && (analysisResult?.contentPillars?.length || 0) > 0 ? 'bg-yellow-500 border-yellow-500' : 'border-[#243045] hover:border-yellow-500/50'}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (selectedPillarIndices.length === (analysisResult?.contentPillars?.length || 0)) {
+                                    setSelectedPillarIndices([]);
+                                  } else {
+                                    setSelectedPillarIndices(analysisResult?.contentPillars?.map((_, i) => i) || []);
+                                  }
+                                }}
+                              >
+                                {selectedPillarIndices.length === (analysisResult?.contentPillars?.length || 0) && (analysisResult?.contentPillars?.length || 0) > 0 && <Check size={8} className="text-black font-black" />}
                               </div>
-                            </th>
-                            <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider w-10">#</th>
-                            <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider">Tuyến nội dung trụ cột</th>
-                            <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider text-center w-16">Videos</th>
-                            <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider text-center w-16">Tỉ lệ</th>
-                            <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider text-right w-24">Hiệu quả</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#243045]/50">
-                          {analysisResult.contentPillars?.map((pillar, i) => {
-                            const successLevel = pillar.percentage > 30 ? 'Cao' : pillar.percentage >= 20 ? 'Trung bình' : 'Thấp';
-                            const successColor = pillar.percentage > 30 ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' : pillar.percentage >= 20 ? 'bg-yellow-500/10 text-yellow-400 border-yellow-500/20' : 'bg-rose-500/10 text-rose-400 border-rose-500/20';
-                            const isPillarSelected = selectedPillarIndices.includes(i);
+                            </div>
+                          </th>
+                          <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider w-10">#</th>
+                          <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider">Tuyến nội dung trụ cột</th>
+                          <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider text-center w-16">Videos</th>
+                          <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider text-center w-16">Tỉ lệ</th>
+                          <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider text-right w-24">Hiệu quả</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#243045]/50">
+                        {analysisResult.contentPillars?.map((pillar, i) => {
+                          const successLevel = pillar.percentage > 30 ? 'Cao' : pillar.percentage >= 20 ? 'Trung bình' : 'Thấp';
+                          const successColor = pillar.percentage > 30 ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' : pillar.percentage >= 20 ? 'bg-yellow-500/10 text-yellow-400 border-yellow-500/20' : 'bg-rose-500/10 text-rose-400 border-rose-500/20';
+                          const isPillarSelected = selectedPillarIndices.includes(i);
 
-                            return (
-                              <React.Fragment key={i}>
-                                <tr
-                                  className={`group transition-colors cursor-pointer ${isPillarSelected ? 'bg-yellow-500/5' : 'hover:bg-white/5'}`}
-                                  onClick={() => togglePillar(i)}
-                                >
-                                  <td className="py-4 text-center">
-                                    <div className="flex justify-center">
-                                      <div className={`w-3.5 h-3.5 rounded border flex items-center justify-center transition-colors ${isPillarSelected ? 'bg-yellow-500 border-yellow-500' : 'border-[#243045] group-hover:border-yellow-500/50'}`}>
-                                        {isPillarSelected && <Check size={8} className="text-black font-black" />}
-                                      </div>
+                          return (
+                            <React.Fragment key={i}>
+                              <tr
+                                className={`group transition-colors cursor-pointer ${isPillarSelected ? 'bg-yellow-500/5' : 'hover:bg-white/5'}`}
+                                onClick={() => togglePillar(i)}
+                              >
+                                <td className="py-4 text-center">
+                                  <div className="flex justify-center">
+                                    <div className={`w-3.5 h-3.5 rounded border flex items-center justify-center transition-colors ${isPillarSelected ? 'bg-yellow-500 border-yellow-500' : 'border-[#243045] group-hover:border-yellow-500/50'}`}>
+                                      {isPillarSelected && <Check size={8} className="text-black font-black" />}
                                     </div>
-                                  </td>
-                                  <td className="py-4 text-[10px] font-mono text-slate-500">{i + 1}</td>
-                                  <td className="py-4 pr-4">
-                                    <div className={`text-sm font-bold transition-colors ${isPillarSelected ? 'text-yellow-400' : 'text-slate-200 group-hover:text-white'}`}>{pillar.title}</div>
-                                    <div className="mt-2 w-full h-1 bg-[#0B1121] rounded-full overflow-hidden max-w-[200px]">
-                                      <div
-                                        className={`h-full transition-all duration-500 ${pillar.percentage > 30 ? 'bg-emerald-500' : pillar.percentage >= 20 ? 'bg-yellow-500' : 'bg-rose-500'}`}
-                                        style={{ width: `${pillar.percentage}%` }}
-                                      ></div>
+                                  </div>
+                                </td>
+                                <td className="py-4 text-[10px] font-mono text-slate-500">{i + 1}</td>
+                                <td className="py-4 pr-4">
+                                  <div className={`text-sm font-bold transition-colors ${isPillarSelected ? 'text-yellow-400' : 'text-slate-200 group-hover:text-white'}`}>{pillar.title}</div>
+                                  <div className="mt-2 w-full h-1 bg-[#0B1121] rounded-full overflow-hidden max-w-[200px]">
+                                    <div
+                                      className={`h-full transition-all duration-500 ${pillar.percentage > 30 ? 'bg-emerald-500' : pillar.percentage >= 20 ? 'bg-yellow-500' : 'bg-rose-500'}`}
+                                      style={{ width: `${pillar.percentage}%` }}
+                                    ></div>
+                                  </div>
+                                </td>
+                                <td className="py-4 text-center text-[10px] font-mono text-white">{pillar.videoCount}</td>
+                                <td className="py-4 text-center text-[10px] font-mono text-yellow-400/80">{pillar.percentage}%</td>
+                                <td className="py-4 text-right">
+                                  <span className={`text-[9px] font-black uppercase tracking-wider px-2 py-1 rounded border ${successColor}`}>
+                                    {successLevel}
+                                  </span>
+                                </td>
+                              </tr>
+                              {/* Video List for this Pillar */}
+                              {pillar.videoIds && pillar.videoIds.length > 0 && (
+                                <tr>
+                                  <td colSpan={6} className="pb-4 pt-1 px-4">
+                                    <div className="bg-[#0B1121]/50 rounded-xl border border-[#243045]/50 p-3 space-y-1.5 ml-8">
+                                      {pillar.videoIds.map(vidId => {
+                                        const video = videos.find(v => v.id === vidId);
+                                        if (!video) return null;
+                                        const isVideoSelected = selectedReportVideoIds.includes(vidId);
+                                        return (
+                                          <div
+                                            key={vidId}
+                                            className={`flex items-center gap-3 p-2 rounded-lg transition-colors cursor-pointer group/vid ${isVideoSelected ? 'bg-yellow-500/10 border border-yellow-500/20' : 'hover:bg-white/5 border border-transparent'}`}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              toggleReportVideo(vidId);
+                                            }}
+                                          >
+                                            <div className={`w-3.5 h-3.5 rounded border flex items-center justify-center transition-colors ${isVideoSelected ? 'bg-yellow-500 border-yellow-500' : 'border-[#243045] group-hover/vid:border-yellow-500/50'}`}>
+                                              {isVideoSelected && <Check size={8} className="text-black font-black" />}
+                                            </div>
+                                            <span className={`text-xs leading-tight transition-colors ${isVideoSelected ? 'text-slate-200' : 'text-slate-500 group-hover/vid:text-slate-300'}`}>
+                                              {video.title}
+                                            </span>
+                                            {isVideoSelected && <Zap size={10} className="text-yellow-500 ml-auto opacity-50" />}
+                                          </div>
+                                        );
+                                      })}
                                     </div>
-                                  </td>
-                                  <td className="py-4 text-center text-[10px] font-mono text-white">{pillar.videoCount}</td>
-                                  <td className="py-4 text-center text-[10px] font-mono text-yellow-400/80">{pillar.percentage}%</td>
-                                  <td className="py-4 text-right">
-                                    <span className={`text-[9px] font-black uppercase tracking-wider px-2 py-1 rounded border ${successColor}`}>
-                                      {successLevel}
-                                    </span>
                                   </td>
                                 </tr>
-                                {/* Video List for this Pillar */}
-                                {pillar.videoIds && pillar.videoIds.length > 0 && (
-                                  <tr>
-                                    <td colSpan={6} className="pb-4 pt-1 px-4">
-                                      <div className="bg-[#0B1121]/50 rounded-xl border border-[#243045]/50 p-3 space-y-1.5 ml-8">
-                                        {pillar.videoIds.map(vidId => {
-                                          const video = videos.find(v => v.id === vidId);
-                                          if (!video) return null;
-                                          const isVideoSelected = selectedReportVideoIds.includes(vidId);
-                                          return (
-                                            <div
-                                              key={vidId}
-                                              className={`flex items-center gap-3 p-2 rounded-lg transition-colors cursor-pointer group/vid ${isVideoSelected ? 'bg-yellow-500/10 border border-yellow-500/20' : 'hover:bg-white/5 border border-transparent'}`}
-                                              onClick={(e) => {
-                                                e.stopPropagation();
-                                                toggleReportVideo(vidId);
-                                              }}
-                                            >
-                                              <div className={`w-3.5 h-3.5 rounded border flex items-center justify-center transition-colors ${isVideoSelected ? 'bg-yellow-500 border-yellow-500' : 'border-[#243045] group-hover/vid:border-yellow-500/50'}`}>
-                                                {isVideoSelected && <Check size={8} className="text-black font-black" />}
-                                              </div>
-                                              <span className={`text-xs leading-tight transition-colors ${isVideoSelected ? 'text-slate-200' : 'text-slate-500 group-hover/vid:text-slate-300'}`}>
-                                                {video.title}
-                                              </span>
-                                              {isVideoSelected && <Zap size={10} className="text-yellow-500 ml-auto opacity-50" />}
-                                            </div>
-                                          );
-                                        })}
-                                      </div>
-                                    </td>
-                                  </tr>
-                                )}
-                              </React.Fragment>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
+                              )}
+                            </React.Fragment>
+                          );
+                        })}
+                      </tbody>
+                    </table>
                   </div>
-                </div>
-
-                {/* Right Column: Strategic Insights */}
-                <div className="space-y-6">
-                  {/* KEYWORD SET (LISTBOX STYLE) */}
-                  <div className={`${THEME.card} border ${THEME.border} p-5 rounded-2xl bg-gradient-to-br from-[#151e2e] to-[#1a2436]`}>
-                    <div className="flex items-center justify-between mb-4">
-                      <h3 className="text-yellow-400 text-[10px] font-black uppercase tracking-widest flex items-center gap-2">
-                        <Hash size={12} /> Bộ từ khóa
-                      </h3>
-                      <div className="flex items-center gap-3">
-                        <button
-                          onClick={() => {
-                            const raw = (analysisResult.keywordGroups || []).map(g => `${g.category}:\n${g.keywords.map(k => `- ${k}`).join('\n')}`).join('\n\n');
-                            setKeywordRawText(raw);
-                            setShowKeywordModal(true);
-                          }}
-                          className="text-[10px] font-bold text-yellow-500 hover:text-yellow-400 uppercase tracking-wider flex items-center gap-1.5 transition-colors"
-                        >
-                          <RefreshCw size={12} /> Dán/Sửa bộ từ khóa
-                        </button>
-
-                        <button
-                          onClick={() => setIsKeywordsCollapsed(!isKeywordsCollapsed)}
-                          className="text-[10px] font-bold text-slate-400 hover:text-white uppercase tracking-wider flex items-center gap-1.5 transition-colors border-l border-[#243045] pl-3"
-                          title={isKeywordsCollapsed ? "Mở rộng" : "Thu gọn"}
-                        >
-                          {isKeywordsCollapsed ? (
-                            <><ChevronDown size={14} /> Mở rộng</>
-                          ) : (
-                            <><ChevronUp size={14} /> Thu gọn</>
-                          )}
-                        </button>
-                      </div>
-                    </div>
-
-                    {!isKeywordsCollapsed && (
-                      <div className="overflow-x-auto animate-in slide-in-from-top-2 duration-200">
-                        <table className="w-full text-left border-collapse">
-                          <thead>
-                            <tr className="border-b border-[#243045]">
-                              <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider w-10">#</th>
-                              <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider">Nhóm từ khóa</th>
-                              <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider text-right w-24">Số lượng</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-[#243045]/50">
-                            {(!analysisResult.keywordGroups || analysisResult.keywordGroups.length === 0) ? (
-                              <tr>
-                                <td colSpan={3} className="py-8 text-center text-slate-600 italic text-xs">
-                                  Chưa có bộ từ khóa. Nhấn "Dán/Sửa bộ từ khóa" để thêm.
-                                </td>
-                              </tr>
-                            ) : (
-                              analysisResult.keywordGroups.map((group, i) => {
-                                const allSelected = group.keywords.every(kw => selectedKeywords.has(`${group.category}:${kw}`));
-                                const someSelected = group.keywords.some(kw => selectedKeywords.has(`${group.category}:${kw}`));
-
-                                return (
-                                  <React.Fragment key={i}>
-                                    <tr className="group hover:bg-white/5 transition-colors">
-                                      <td className="py-4 text-[10px] font-mono text-slate-500">
-                                        <div className="flex items-center gap-2">
-                                          <input
-                                            type="checkbox"
-                                            className="w-3 h-3 rounded border-[#243045] bg-[#0B1121] text-yellow-500 focus:ring-yellow-500/20"
-                                            checked={allSelected}
-                                            ref={el => { if (el) el.indeterminate = someSelected && !allSelected; }}
-                                            onChange={() => toggleCategory(group.category, group.keywords)}
-                                          />
-                                          {i + 1}
-                                        </div>
-                                      </td>
-                                      <td className="py-4 pr-4">
-                                        <div
-                                          className="text-sm font-bold text-slate-200 group-hover:text-white transition-colors cursor-pointer flex items-center gap-2"
-                                          onClick={() => toggleCategory(group.category, group.keywords)}
-                                        >
-                                          {group.category}
-                                        </div>
-                                      </td>
-                                      <td className="py-4 text-right">
-                                        <span className="text-[10px] font-mono text-yellow-400/80 bg-yellow-500/10 px-2 py-1 rounded border border-yellow-500/20">
-                                          {group.keywords.length} từ khóa
-                                        </span>
-                                      </td>
-                                    </tr>
-                                    <tr>
-                                      <td colSpan={3} className="pb-4 pt-1 px-4">
-                                        <div className="bg-[#0B1121]/50 rounded-xl border border-[#243045]/50 p-3 flex flex-wrap gap-2 ml-8">
-                                          {group.keywords.map((kw, j) => (
-                                            <label
-                                              key={j}
-                                              className={`flex items-center gap-2 text-[11px] px-2 py-1 rounded border transition-all cursor-pointer select-none ${selectedKeywords.has(`${group.category}:${kw}`)
-                                                ? 'bg-yellow-500/10 text-yellow-400 border-yellow-500/30'
-                                                : 'bg-[#1a2436] text-slate-500 border-[#243045] opacity-60'
-                                                }`}
-                                            >
-                                              <input
-                                                type="checkbox"
-                                                className="w-2.5 h-2.5 rounded-sm border-none bg-black/20 text-yellow-500 focus:ring-0"
-                                                checked={selectedKeywords.has(`${group.category}:${kw}`)}
-                                                onChange={() => toggleKeyword(group.category, kw)}
-                                              />
-                                              {kw}
-                                            </label>
-                                          ))}
-                                        </div>
-                                      </td>
-                                    </tr>
-                                  </React.Fragment>
-                                );
-                              })
-                            )}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* TITLE FORMULA SET (LISTBOX STYLE) */}
-                  <div className={`${THEME.card} border ${THEME.border} p-5 rounded-2xl bg-gradient-to-br from-[#151e2e] to-[#1a2436]`}>
-                    <div className="flex items-center justify-between mb-4">
-                      <h3 className="text-yellow-400 text-[10px] font-black uppercase tracking-widest flex items-center gap-2">
-                        <Hash size={12} /> Bộ công thức tiêu đề
-                      </h3>
-                      <div className="flex items-center gap-3">
-                        <button
-                          onClick={() => {
-                            const raw = (analysisResult.titleFormulaGroups || []).map(g => `${g.category}:\n${g.formulas.map(f => `- ${f}`).join('\n')}`).join('\n\n');
-                            setTitleFormulaRawText(raw);
-                            setShowTitleFormulaModal(true);
-                          }}
-                          className="text-[10px] font-bold text-yellow-500 hover:text-yellow-400 uppercase tracking-wider flex items-center gap-1.5 transition-colors"
-                        >
-                          <RefreshCw size={12} /> Dán/Sửa bộ công thức tiêu đề
-                        </button>
-
-                        <button
-                          onClick={() => setIsTitleFormulasCollapsed(!isTitleFormulasCollapsed)}
-                          className="text-[10px] font-bold text-slate-400 hover:text-white uppercase tracking-wider flex items-center gap-1.5 transition-colors border-l border-[#243045] pl-3"
-                          title={isTitleFormulasCollapsed ? "Mở rộng" : "Thu gọn"}
-                        >
-                          {isTitleFormulasCollapsed ? (
-                            <><ChevronDown size={14} /> Mở rộng</>
-                          ) : (
-                            <><ChevronUp size={14} /> Thu gọn</>
-                          )}
-                        </button>
-                      </div>
-                    </div>
-
-                    {!isTitleFormulasCollapsed && (
-                      <div className="overflow-x-auto animate-in slide-in-from-top-2 duration-200">
-                        <table className="w-full text-left border-collapse">
-                          <thead>
-                            <tr className="border-b border-[#243045]">
-                              <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider w-10">#</th>
-                              <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider">Nhóm công thức</th>
-                              <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider text-right w-24">Số lượng</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-[#243045]/50">
-                            {(!analysisResult.titleFormulaGroups || analysisResult.titleFormulaGroups.length === 0) ? (
-                              <tr>
-                                <td colSpan={3} className="py-8 text-center text-slate-600 italic text-xs">
-                                  Chưa có bộ công thức tiêu đề. Nhấn "Dán/Sửa bộ công thức tiêu đề" để thêm.
-                                </td>
-                              </tr>
-                            ) : (
-                              analysisResult.titleFormulaGroups.map((group, i) => {
-                                const allSelected = group.formulas.every(f => selectedTitleFormulas.has(`${group.category}:${f}`));
-                                const someSelected = group.formulas.some(f => selectedTitleFormulas.has(`${group.category}:${f}`));
-
-                                return (
-                                  <React.Fragment key={i}>
-                                    <tr className="group hover:bg-white/5 transition-colors">
-                                      <td className="py-4 text-[10px] font-mono text-slate-500">
-                                        <div className="flex items-center gap-2">
-                                          <input
-                                            type="checkbox"
-                                            className="w-3 h-3 rounded border-[#243045] bg-[#0B1121] text-yellow-500 focus:ring-yellow-500/20"
-                                            checked={allSelected}
-                                            ref={el => { if (el) el.indeterminate = someSelected && !allSelected; }}
-                                            onChange={() => toggleTitleFormulaCategory(group.category, group.formulas)}
-                                          />
-                                          {i + 1}
-                                        </div>
-                                      </td>
-                                      <td className="py-4 pr-4">
-                                        <div
-                                          className="text-sm font-bold text-slate-200 group-hover:text-white transition-colors cursor-pointer flex items-center gap-2"
-                                          onClick={() => toggleTitleFormulaCategory(group.category, group.formulas)}
-                                        >
-                                          {group.category}
-                                        </div>
-                                      </td>
-                                      <td className="py-4 text-right">
-                                        <span className="text-[10px] font-mono text-yellow-400/80 bg-yellow-500/10 px-2 py-1 rounded border border-yellow-500/20">
-                                          {group.formulas.length} công thức
-                                        </span>
-                                      </td>
-                                    </tr>
-                                    <tr>
-                                      <td colSpan={3} className="pb-4 pt-1 px-4">
-                                        <div className="bg-[#0B1121]/50 rounded-xl border border-[#243045]/50 p-3 flex flex-wrap gap-2 ml-8">
-                                          {group.formulas.map((f, j) => (
-                                            <label
-                                              key={j}
-                                              className={`flex items-center gap-2 text-[11px] px-2 py-1 rounded border transition-all cursor-pointer select-none ${selectedTitleFormulas.has(`${group.category}:${f}`)
-                                                ? 'bg-yellow-500/10 text-yellow-400 border-yellow-500/30'
-                                                : 'bg-[#1a2436] text-slate-500 border-[#243045] opacity-60'
-                                                }`}
-                                            >
-                                              <input
-                                                type="checkbox"
-                                                className="w-2.5 h-2.5 rounded-sm border-none bg-black/20 text-yellow-500 focus:ring-0"
-                                                checked={selectedTitleFormulas.has(`${group.category}:${f}`)}
-                                                onChange={() => toggleTitleFormula(group.category, f)}
-                                              />
-                                              {f}
-                                            </label>
-                                          ))}
-                                        </div>
-                                      </td>
-                                    </tr>
-                                  </React.Fragment>
-                                );
-                              })
-                            )}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* PILLAR SET (LISTBOX STYLE) */}
-                  <div className={`${THEME.card} border ${THEME.border} p-5 rounded-2xl bg-gradient-to-br from-[#151e2e] to-[#1a2436]`}>
-                    <div className="flex items-center justify-between mb-4">
-                      <h3 className="text-sky-400 text-[10px] font-black uppercase tracking-widest flex items-center gap-2">
-                        <Anchor size={12} /> Tuyến nội dung trụ cột
-                      </h3>
-                      <div className="flex items-center gap-3">
-                        <button
-                          onClick={() => {
-                            const raw = (analysisResult.pillarGroups || []).map(g => `${g.category}:\n${g.pillars.map(p => `- ${p}`).join('\n')}`).join('\n\n');
-                            setPillarRawText(raw);
-                            setShowPillarModal(true);
-                          }}
-                          className="text-[10px] font-bold text-sky-500 hover:text-sky-400 uppercase tracking-wider flex items-center gap-1.5 transition-colors"
-                        >
-                          <RefreshCw size={12} /> Dán/Sửa bộ trụ cột
-                        </button>
-
-                        <button
-                          onClick={() => setIsPillarsCollapsed(!isPillarsCollapsed)}
-                          className="text-[10px] font-bold text-slate-400 hover:text-white uppercase tracking-wider flex items-center gap-1.5 transition-colors border-l border-[#243045] pl-3"
-                          title={isPillarsCollapsed ? "Mở rộng" : "Thu gọn"}
-                        >
-                          {isPillarsCollapsed ? (
-                            <><ChevronDown size={14} /> Mở rộng</>
-                          ) : (
-                            <><ChevronUp size={14} /> Thu gọn</>
-                          )}
-                        </button>
-                      </div>
-                    </div>
-
-                    {!isPillarsCollapsed && (
-                      <div className="overflow-x-auto animate-in slide-in-from-top-2 duration-200">
-                        <table className="w-full text-left border-collapse">
-                          <thead>
-                            <tr className="border-b border-[#243045]">
-                              <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider w-10">#</th>
-                              <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider">Nhóm trụ cột</th>
-                              <th className="pb-3 text-[9px] font-black text-slate-500 uppercase tracking-wider text-right w-24">Số lượng</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-[#243045]/50">
-                            {(!analysisResult.pillarGroups || analysisResult.pillarGroups.length === 0) ? (
-                              <tr>
-                                <td colSpan={3} className="py-8 text-center text-slate-600 italic text-xs">
-                                  Chưa có bộ trụ cột nội dung. Nhấn "Dán/Sửa bộ trụ cột" để thêm.
-                                </td>
-                              </tr>
-                            ) : (
-                              analysisResult.pillarGroups.map((group, i) => {
-                                const allSelected = group.pillars.every(p => selectedPillars.has(`${group.category}:${p}`));
-                                const someSelected = group.pillars.some(p => selectedPillars.has(`${group.category}:${p}`));
-
-                                return (
-                                  <React.Fragment key={i}>
-                                    <tr className="group hover:bg-white/5 transition-colors">
-                                      <td className="py-4 text-[10px] font-mono text-slate-500">
-                                        <div className="flex items-center gap-2">
-                                          <input
-                                            type="checkbox"
-                                            className="w-3 h-3 rounded border-[#243045] bg-[#0B1121] text-sky-500 focus:ring-sky-500/20"
-                                            checked={allSelected}
-                                            ref={el => { if (el) el.indeterminate = someSelected && !allSelected; }}
-                                            onChange={() => togglePillarSetCategory(group.category, group.pillars)}
-                                          />
-                                          {i + 1}
-                                        </div>
-                                      </td>
-                                      <td className="py-4 pr-4">
-                                        <div
-                                          className="text-sm font-bold text-slate-200 group-hover:text-white transition-colors cursor-pointer flex items-center gap-2"
-                                          onClick={() => togglePillarSetCategory(group.category, group.pillars)}
-                                        >
-                                          {group.category}
-                                        </div>
-                                      </td>
-                                      <td className="py-4 text-right">
-                                        <span className="text-[10px] font-mono text-sky-400/80 bg-sky-500/10 px-2 py-1 rounded border border-sky-500/20">
-                                          {group.pillars.length} trụ cột
-                                        </span>
-                                      </td>
-                                    </tr>
-                                    <tr>
-                                      <td colSpan={3} className="pb-4 pt-1 px-4">
-                                        <div className="bg-[#0B1121]/50 rounded-xl border border-[#243045]/50 p-3 flex flex-wrap gap-2 ml-8">
-                                          {group.pillars.map((p, j) => (
-                                            <label
-                                              key={j}
-                                              className={`flex items-center gap-2 text-[11px] px-2 py-1 rounded border transition-all cursor-pointer select-none ${selectedPillars.has(`${group.category}:${p}`)
-                                                ? 'bg-sky-500/10 text-sky-400 border-sky-500/30'
-                                                : 'bg-[#1a2436] text-slate-500 border-[#243045] opacity-60'
-                                                }`}
-                                            >
-                                              <input
-                                                type="checkbox"
-                                                className="w-2.5 h-2.5 rounded-sm border-none bg-black/20 text-sky-500 focus:ring-0"
-                                                checked={selectedPillars.has(`${group.category}:${p}`)}
-                                                onChange={() => togglePillarSetItem(group.category, p)}
-                                              />
-                                              {p}
-                                            </label>
-                                          ))}
-                                        </div>
-                                      </td>
-                                    </tr>
-                                  </React.Fragment>
-                                );
-                              })
-                            )}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </div>
-
-
-
-
-
-
-
-
                 </div>
               </div>
             </section>
